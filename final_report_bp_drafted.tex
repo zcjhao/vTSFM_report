@@ -47,7 +47,7 @@ Dashboard: \url{https://forge.coreweave.com/wandb/jc6980-columbia-university/vts
 -- Key gains: 4-slot zero-wait fusion = 2.64--3.59$\times$ vs.\ 4-slot unfused at 80\,req/s (7.15$\times$ TimesFM, 6.12$\times$ Toto, 3.11$\times$ Moirai vs.\ FastAPI; 28,800 verified forecasts); 16-slot TimesFM = 75.75\,req/s at 247\,ms p99.
 -- Single-request: fixed-shape CUDA Graphs = 4.69--5.44$\times$ lower latency (TimesFM), 3.56--4.98$\times$ higher throughput (Toto HTTP, bit-exact).
 -- Negative/boundary results: guarded \texttt{torch.compile} = $-$21--24\% on Toto; whole compile = +36--43\% warm on Toto but fails parity on Chiller~6 condenser flow (110--145 of 4,320 values miss on Toto, 41--59 on TimesFM); Moirai fused SDPA = $-$30\% latency / $-$57\% alloc at $H96$ but drifts from block~10 on $H1024$.
--- Model-specific + downstream: TimesFM sign-pass batching (1.96$\times$ in a direct A100 comparison), Toto autograd bypass (+68--71\%), batched conformal calibration = 4.69$\times$ (286.1 $\to$ 61.0\,s, identical anomalies).
+-- Model-specific + downstream: TimesFM sign-pass batching (1.96$\times$ in a direct A100 comparison), Toto autograd bypass (+68--71\%), batched conformal calibration = 4.89$\times$ (282.3 $\to$ 57.8\,s, identical anomalies).
 -- Setup: 1$\times$ NVIDIA A100-40GB, IBM AssetOpsBench telemetry.
 -- Gap: single-request Python wrappers; LLM engines assume text tokenizers.
 -- Nsight ($B1$): GPU busy 16--27\%; 1,234--10,958 kernels/forecast (host-bound).
@@ -59,7 +59,7 @@ Dashboard: \url{https://forge.coreweave.com/wandb/jc6980-columbia-university/vts
 -- \texttt{torch.compile}: guarded $-$21--24\% Toto; whole +36--43\%, 110--145 of 4,320 Chiller~6 flow misses.
 -- Moirai SDPA: $-$30\% latency, $-$57\% alloc ($H96$); block-10 drift ($H1024$).
 -- Fast paths: TimesFM sign-batch 1.96$\times$ (direct A100); Toto autograd bypass +68--71\%.
--- Downstream: batched conformal calibration 4.69$\times$ (286.1 $\to$ 61.0\,s), identical anomalies.
+-- Downstream: batched conformal calibration 4.89$\times$ (282.3 $\to$ 57.8\,s), identical anomalies.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -303,9 +303,8 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
   \item \textbf{Forecast-block scheduling ($H{=}1024$; Fig.~\ref{fig:moirai_pair}, right):}
   \begin{itemize}
     \item Block sizes: TimesFM 128, Toto 768, Moirai 64.
-    % TODO(W&B rerun): the bursty 1.75x figure (5.86 to 10.28 req/s) below is from the Dec 2 round; update if the rerun on current main differs.
     \item TimesFM (homogeneous $B2/C512/H1024$ burst): initial 7.36\,req/s $\to$ fused KV appends + grouped prefills + deferred quantile assembly $\to$ 10.56 vs.\ 10.40\,req/s whole (+1.6\%; 1,800/1,800 pass).
-    \item TimesFM lead is workload-specific: a later replay needed one-step prefill grouping to stay ahead (10.44 vs.\ 10.02\,req/s; 8.36 without it); block mode led a bursty mixed-shape scenario 1.75$\times$ (5.86 $\to$ 10.28\,req/s), but whole fusion won a matched mixed $H96/H1024$ replay (20.11 vs.\ 17.37 completions/s).
+    \item TimesFM lead is workload-specific: a later replay needed one-step prefill grouping to stay ahead (10.44 vs.\ 10.02\,req/s; 8.36 without it); block mode led a bursty mixed-shape scenario 1.80$\times$ (5.51 $\to$ 9.92\,req/s), but whole fusion won a matched mixed $H96/H1024$ replay (20.11 vs.\ 17.37 completions/s).
     \item Toto ($B2/C512/H1024$): eager blocks 7.19 vs.\ 26.44\,req/s whole; 2-phase CUDA Graph blocks = 37.95\,req/s saturated (+43.5\%, p95 3.51 $\to$ 2.44\,s) and 17.69 vs.\ 12.22\,req/s mixed (+44.7\%, p95 6.61 $\to$ 4.11\,s); +102--106\,MiB NVML; all 1,200 forecasts pass Eq.~\eqref{eq:parity}.
     \item Toto matched control: a whole-forecast CUDA Graph with a 2-row fusion cap reached 43.59\,req/s, 17.1\% (saturated) and 14.3\% (mixed) ahead of graph blocks with 140\,MiB less memory $\to$ the gain comes from replay rather than block scheduling.
     \item Moirai: cross-request block fusion drifted $H1024$ quantiles by up to 0.028 $\to$ isolated 64-step blocks saved 214\,MiB NVML (Torch peak 179.8 $\to$ 85.4\,MiB) but dropped saturated throughput 11.33 $\to$ 3.81\,req/s (mixed 8.29 $\to$ 7.86\,req/s); graph-backed blocks recover to 9.72\,req/s (whole fusion still leads by about 12\%) and lead a mixed burst by 37.6\%.
@@ -334,7 +333,7 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
   \item Block steps ($H1024$; Fig.~\ref{fig:moirai_pair}): 128 TimesFM, 768 Toto, 64 Moirai.
   \item TimesFM blocks (homogeneous burst): 7.36 $\to$ 10.56\,req/s (vs.\ 10.40 whole, +1.6\%; 1,800/1,800 pass).
   \item TimesFM block fixes: fused KV appends, grouped prefills, deferred quantiles.
-  \item TimesFM bursty mixed shapes: block stepping 1.75$\times$ vs.\ whole (5.86 $\to$ 10.28\,req/s).
+  \item TimesFM bursty mixed shapes: block stepping 1.80$\times$ vs.\ whole (5.51 $\to$ 9.92\,req/s).
   \item TimesFM caveats: later replay leads only with one-step prefill grouping (10.44 vs.\ 10.02; 8.36 without); whole wins matched mixed $H96/H1024$ (20.11 vs.\ 17.37/s).
   \item Toto eager blocks: 7.19 vs.\ 26.44\,req/s whole (slower).
   \item Toto 2-phase graph blocks ($B2/C512/H1024$): 37.95\,req/s saturated (+43.5\%).
@@ -411,8 +410,7 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
   \end{itemize}
   \item \textbf{Lower precision (TF32 and BF16)~\cite{precision}:}
   \begin{itemize}
-    % TODO(W&B rerun): the B4 TF32/BF16 ratios below are from the Dec 2 round; update if the rerun on current main differs.
-    \item Small-batch speedup minimal (at $B4$, TF32: 1.01--1.08$\times$; BF16: 0.97--0.98$\times$) because batch-1 inference is 73--84\% host-bound; gains grow with batch size (TF32 median latency $-$21\% for Toto at $B16$, $-$16\% for Moirai at $B8$).
+    \item Small-batch speedup minimal (at $B4$, TF32: 0.99--1.07$\times$; BF16: 0.92--0.95$\times$) because batch-1 inference is 73--84\% host-bound; gains grow with batch size (TF32 median latency $-$21\% for Toto at $B16$, $-$16\% for Moirai at $B8$).
     \item TimesFM TF32: packed sign passes broke Eq.~\eqref{eq:parity}; split passes passed 25,290/25,290 bit-exactly vs.\ native TF32 (vs.\ packed FP32 at $B16$: $-$12\% memory, +36\% median latency; $<$0.033\% 5-signal MAE shift).
     \item Toto/Moirai BF16: cuts device memory 26\% on Toto ($B16$) and 7\% on Moirai ($B8$) with 16\% and 10\% lower median latency ($<$0.2\% MAE shift); required CPU-built rotary tables (avoid 1-ULP CUDA sin/cos drift) and a FlashAttention bypass for Toto attention batches above 65,535; FP32 stays default, TF32/BF16 opt-in.
   \end{itemize}
@@ -439,7 +437,7 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
   \item Cold compile (TimesFM): 41--98\,s/shape.
   \item Whole-compile parity: 110--145 of 4,320 Chiller~6 condenser-flow values miss on Toto, 41--59 on TimesFM (opt-in).
   \item Drift mechanism: near-zero quantiles on a series reaching $\sim 10^4$ amplify FP32 rounding.
-  \item \textbf{Lower precision (TF32/BF16)~\cite{precision}:} minimal small-batch gain (at $B4$: TF32 1.01--1.08$\times$, BF16 0.97--0.98$\times$; host-bound).
+  \item \textbf{Lower precision (TF32/BF16)~\cite{precision}:} minimal small-batch gain (at $B4$: TF32 0.99--1.07$\times$, BF16 0.92--0.95$\times$; host-bound).
   \item Larger batches: TF32 median latency $-$21\% (Toto $B16$), $-$16\% (Moirai $B8$).
   \item TimesFM TF32: packed flips fail Eq.~\eqref{eq:parity}; split passes 25,290/25,290 bit-exact.
   \item TimesFM split TF32 (vs.\ packed FP32, $B16$): $-$12\% mem, +36\% median lat, $<$0.033\% MAE.
@@ -511,8 +509,7 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
     \item Toto: vTSFM only stack clearing 500\,ms at 20\,req/s (366.6\,ms p99); fixed Triton TorchScript leads unloaded $B1$ (14.89 vs.\ a pooled 8.09\,req/s for vTSFM, whose repeats ranged 6.4--13.2).
     \item TimesFM caveats: passes 10\,req/s; 2/3 repeats at 40\,req/s hit slow regime (2.58--2.79\,s vs.\ 272\,ms p99); warm NVML 5,209\,MiB vs.\ 3,523\,MiB FastAPI (4,158\,MiB retained PyTorch allocator reserve).
   \end{itemize}
-  % TODO(W&B rerun): calibration numbers below (also abstract, Table IV, conclusion) are from the Dec 2 round; update if the rerun on current main differs.
-  \item \textbf{Downstream AssetOpsBench anomaly calibration:} opt-in batched conformal calibration on Chiller~6 Toto~2 recipe: end-to-end recipe wall time 286.1 $\to$ 61.0\,s (4.69$\times$), +434\,MiB peak memory, bit-identical residuals, bounds, and same 8 flagged anomalies.
+  \item \textbf{Downstream AssetOpsBench anomaly calibration:} opt-in batched conformal calibration on Chiller~6 Toto~2 recipe: end-to-end recipe wall time 282.3 $\to$ 57.8\,s (4.89$\times$), +434\,MiB peak memory, bit-identical residuals, bounds, and same 8 flagged anomalies.
   \item Matrix~\cite{engines}: vTSFM vs.\ FastAPI, Ray~2.60, Triton~2.59 (eager, TorchScript).
   \item Coverage: 186/186 cells, 55,800/55,800 pass Eq.~\eqref{eq:parity}; Moirai failed TorchScript export.
   \item Moirai SLO: vTSFM clears 80/s (2$\times$ Triton, 4$\times$ FastAPI/Ray).
@@ -522,7 +519,7 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
   \item TimesFM 40/s p99: 2/3 runs 2.58--2.79\,s (vs.\ 272\,ms).
   \item TimesFM NVML: 5,209\,MiB warm (4,158\,MiB PyTorch allocator reserve).
   \item \textbf{Downstream conformal calibration:} AssetOpsBench Chiller~6 Toto~2 anomaly recipe.
-  \item Batched calibration (recipe wall time): 286.1 $\to$ 61.0\,s (4.69$\times$), +434\,MiB peak memory.
+  \item Batched calibration (recipe wall time): 282.3 $\to$ 57.8\,s (4.89$\times$), +434\,MiB peak memory.
   \item Calibration parity: bit-identical residuals, bounds, exact same 8 anomalies.
 \end{itemize}
 
@@ -544,7 +541,7 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
     Forecast-block scheduling & All 3 & +1.6\% (TFM), +44\% (Toto graph), $-$214\,MiB & $-$66\% req/s (Moirai eager); whole graph beats Toto blocks 17\% & Pass & Opt-in \\
     \texttt{torch.compile} (core / whole) & Toto / TFM & Core: $-$21--24\%; Whole: +36--43\% / 1.8--2.95$\times$ & 21--98\,s compile/shape; 41--145 Chiller~6 misses & Fails condenser flow & Opt-in \\
     Reduced precision (TF32 / BF16) & All 3 & TF32: $-$12\% mem (TFM); BF16: $-$7--26\% mem & Split TF32 36\% slower; CPU RoPE / $>$65k guard & $<$0.033\% / $<$0.2\% MAE & Opt-in \\
-    Batched conformal calibration & Toto & 4.69$\times$ faster (286.1 $\to$ 61.0\,s) & +434\,MiB peak memory; compatible windows & Bit-identical (8 anom.) & Opt-in \\
+    Batched conformal calibration & Toto & 4.89$\times$ faster (282.3 $\to$ 57.8\,s) & +434\,MiB peak memory; compatible windows & Bit-identical (8 anom.) & Opt-in \\
     \bottomrule
   \end{tabularx}
 \end{table*}
@@ -577,8 +574,7 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
   \item \textbf{Reproducibility and tracking:}
   \begin{itemize}
     \item Open-source code, harnesses, Nsight trace releases~\cite{vtsfm,profile}; CSV/JSON data + figure scripts in report repo~\cite{matrix,compile}.
-    % TODO(W&B rerun): update the group count and add the new W&B report link (page-1 Dashboard URL) once the rerun is published.
-    \item Public Weights \& Biases dashboard (linked page~1): 10 optimization groups, baseline vs.\ optimized arms, explicit parity tags.
+    \item Public Weights \& Biases dashboard (linked page~1): 11 optimization groups plus the end-to-end comparison, re-measured on the final code (commit 5710108), baseline vs.\ optimized arms, explicit parity tags.
   \end{itemize}
   \item \textbf{Future work:}
   \begin{itemize}
@@ -602,12 +598,12 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
 \begin{itemize}
   \item Built/profiled/evaluated vTSFM (vLLM~0.33 V1 plugin for TimesFM~2.5, Toto~2, Moirai~2.0; no vLLM fork).
   \item Key finding: batch-1 TSFM serving is host-bound (73--84\% GPU idle).
-  \item Headline verified gains: 3.11--7.15$\times$ over FastAPI at 80\,req/s (75.75\,req/s, 247\,ms p99 on 16-slot TimesFM), up to 5.44$\times$ single-request latency reduction via CUDA Graphs, +43.5--44.7\% graph-backed Toto blocks over eager whole fusion (a matched whole-forecast graph is 14--17\% faster still), 4.69$\times$ downstream conformal calibration.
+  \item Headline verified gains: 3.11--7.15$\times$ over FastAPI at 80\,req/s (75.75\,req/s, 247\,ms p99 on 16-slot TimesFM), up to 5.44$\times$ single-request latency reduction via CUDA Graphs, +43.5--44.7\% graph-backed Toto blocks over eager whole fusion (a matched whole-forecast graph is 14--17\% faster still), 4.89$\times$ downstream conformal calibration.
   \item Core takeaway: match optimizations to model execution structure and always validate against independent native checkpoints.
   \item Built vTSFM: vLLM~0.33 V1 TSFM plugin (no fork).
   \item Profile: batch-1 TSFM serving is host-bound (73--84\% GPU idle).
   \item Burst gain: 3.11--7.15$\times$ vs.\ FastAPI (80/s); 75.75/s 16-slot TimesFM.
-  \item Single-req/downstream: up to 5.44$\times$ CUDA Graphs; 4.69$\times$ conformal calibration.
+  \item Single-req/downstream: up to 5.44$\times$ CUDA Graphs; 4.89$\times$ conformal calibration.
   \item Takeaway: match optimizations to model structure; always verify native parity.
 \end{itemize}
 
