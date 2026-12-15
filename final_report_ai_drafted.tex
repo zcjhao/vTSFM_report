@@ -49,20 +49,24 @@ time-series foundation models, inference serving, vLLM, dynamic batching, CUDA G
 \end{IEEEkeywords}
 
 \section{Introduction}
-Industrial monitoring systems track hundreds of continuous sensor streams across chillers, compressors, and pumps to forecast future readings and detect anomalies~\cite{assetops}. Pretrained time-series foundation models (TSFMs) such as TimesFM~2.5~\cite{timesfm}, Toto~2~\cite{toto}, and Moirai~2.0~\cite{moirai} eliminate per-sensor training with a single zero-shot checkpoint. In practice, however, TSFM serving lags far behind LLM serving: because engines like vLLM~\cite{vllm} expect text tokenizers and token-by-token generation, TSFMs are typically served one request at a time behind separate Python wrappers. Under sensor bursts, p99 latency grows to 3--16\,s while an expensive GPU sits largely idle.
+Monitoring industrial systems is a complex task, requiring the real-time analysis of hundreds different continuous machine sensor data streams to forecast future readings and detect anomalies that may interrupt normal functioning ~\cite{assetops}. Time-series foundation models (TSFMs) such as TimesFM~2.5~\cite{timesfm}, Toto~2~\cite{toto}, and Moirai~2.0~\cite{moirai} thus fit well for such tasks, as their strong zero-shot performance eliminates the need for training per-sensor models, saving time and cost. However, in practice, TSFM serving lags significantly behind the efficiency LLM serving--because engines like vLLM are built for text tokenizers and auto-regressive causal decoding, TSFMs are often called one request at a time with naive Python wrappers that backlog upon sensor bursts while GPUs remain largely idle and wasted.
 
-Our Nsight Systems traces explain why: although TSFMs are compact (11M--313M parameters), their patch normalization, multi-block decoding, and quantile heads launch 1,234--10,958 tiny 2--4\,$\mu$s kernels per forecast in eager PyTorch, leaving an A100 idle 73--84\% of the time at batch~1. Simply admitting concurrent requests fails if each request still runs its own separate model call.
+Our initial traces shed some light into the matter; despite the compactness of TSFMs (ranging from several thousand parameters to a few hundred million), throughput fails to increase when request volume does, even with allowing running multiple copies of the model with the GPU rarely being busy. Since most TSFMs use quantile heads and multi-block decoding normalization, each forecast launches thousands of microsecond-long kernels per forecast, leaving requests severely and unnecessarily host-bound. It's clear that TSFM serving is far from optimized. 
 
-We ask: \emph{Can vLLM serve TSFMs with varied architectures and numerical inputs at high A100 throughput without non-negligibly changing model math?} To answer this, we built \textbf{vTSFM}~\cite{vtsfm}, a vLLM~0.33 V1 plugin hosting TimesFM~2.5, Toto~2, and Moirai~2.0 behind one numerical endpoint (\texttt{POST /pooling}). Following a \emph{baseline $\to$ profile $\to$ optimize $\to$ re-measure $\to$ validate $\to$ explain} loop, we evaluate four inference-only phases: (1)~integration and profiling baseline; (2)~batching and scheduling; (3)~single-request CUDA Graphs, \texttt{torch.compile}, and reduced precision; and (4)~model-specific waste removal---verifying forecasts against an independent native FP32 checkpoint and reporting both wins and regressions openly.
+We thus ask: \emph{Can we build an efficient serving engine for TSFMs that supports multiple popular TSFM architectures at high A100 throughput without non-negligibly affecting forecast quality?} To answer this, we introduce \textbf{vTSFM}~\cite{vtsfm}, a vLLM~0.33 V1 plugin supporting TimesFM~2.5, Toto~2, and Moirai~2.0 within a shared numerical endpoint. Following the \emph{baseline $\to$ profile $\to$ optimize $\to$ re-measure $\to$ validate $\to$ explain} sequence, we structure our experimentation and report into four phases: 1. baseline profiling and initial integration into vLLM; 2. batching and scheduling; 3. optimizations concerning individual requests, such as CUDA Graphs, torch.compile, and quantization; and 4. model-specific optimizations. 
+%tonytonytonytonystartstartstartstartherehereherehere
 
 \section{Literature Review}
-\subsection{Time-Series Foundation Models}
-Zero-shot TSFMs adapt Transformers to continuous numerical patches with distinct runtime bottlenecks. \textbf{TimesFM~2.5 (200M)}~\cite{timesfm} uses 32-point input patches, 128-step output blocks, quantile-crossing correction, and flip invariance---decoding both $x$ and $-x$ and returning $(f(x)-f(-x))/2$. \textbf{Toto~2 (313M)}~\cite{toto} uses 32-point patches, 768-step decode blocks, and unit-scaled linear layers whose upstream code wraps inference operations in custom PyTorch \texttt{autograd.Function} calls. \textbf{Moirai~2.0 small}~\cite{moirai} emits 64-step autoregressive multi-quantile blocks and materializes a dense $L\times L$ attention score matrix to add a multi-sensor bias term even on single-sensor inputs. Earlier community work prototyped a vLLM~0.16 plugin for Chronos-2~\cite{chronos2}, which served as our starting reference before we generalized the adapter boundary to vLLM~0.33 V1 across these three families.
 
-\subsection{How TSFM Serving Differs from LLM Serving}
-LLM engines such as vLLM~\cite{vllm} and SGLang optimize memory-bandwidth-bound token decoding for 7B--70B models. TSFMs invert three assumptions: (1)~small FP32 footprints (1--3\,GiB) make \textbf{CPU Python dispatch and kernel launches}---not GPU memory bandwidth---the primary small-batch bottleneck; (2)~inputs are variable-length continuous histories with missing-value masks and probabilistic nine-quantile outputs rather than tokenized text; and (3)~typical industrial horizons ($H{=}96$) finish in 1--2 decode blocks, so performance hinges on safely grouping compatible shapes and cutting per-call host overhead without altering per-series scaling, masks, or quantiles.
+\textbf{Time-Series Foundation Models.}
+Time series foundation models (TSFMs) provide strong zero-shot performance on a diverse range of forecasting tasks, and are used extensively in industrial systems monitoring. Toto~2~(313M)~\cite{toto} is a 313-million-parameter model that utilizes 32 timestep patches, 768 step blocks, and multivariate group attention. TimesFM~2.5~(200M)~\cite{timesfm} is a 200-million-parameter model that utilizes 32 timestep patches, 128 step blocks, quantile-crossing correction, and flip invariance. Moirai~2.0~small~\cite{moirai} is an 11-million-parameter model that utilizes 16 timestep patches, 64 step blocks, and multi-sensor attention. All chosen models are decoder-only transformers that output numerical patches, though there are TSFMs that break this pattern, such as Chronos~2~\cite{chronos2} that uses an encoder-decoder architecture or TiRex~2~\cite{tirex2} that uses a recurrent xLSTM.
 
-%tonytonytonytonyendendendendherehereherehere
+\textbf{LLM vs.\ TSFM Serving.}
+Large language model (LLM) serving engines, such as vLLM~\cite{vllm} or SGLang~\cite{sglang}, aim to optimize LLM serving, with heavy focus on the often memory-bandwidth-bound task of auto-regressive token decoding. Techniques to manage KV caches (i.e. PagedAttention, RadixAttention), speculative decoding, and continuous token-level batching are thus central to a strong LLM serving engine. TSFM serving, however, differs in a few fundamental ways: 1. TSFMs are generally much smaller than LLMs, often less than 1 GB, so CPU dispatching and kernel launches become the primary bottleneck over memory bandwidth; 2. inputs to the model are not text tokens but rather numerical arrays that may contain missing values, and outputs are continuous quantile patches; 3. output have lengths that are often much shorter than LLM responses, as most forecasts can finish within a few decode blocks, but also require much safer grouping and robustness, as slight numerical differences could be highly detrimental when used to make real-world decisions.
+
+\textbf{Current TSFM Serving and How vTSFM Differs.}
+At the time of this project, TSFMs are typically served request-by-request using FastAPI wrappers (a different server per model) or generic servers such as NVIDIA Triton or Ray Serve~\cite{engines}, that require explicit handling for each model's quirks and fail to consistently incorporate TSFM-aware optimizations. An earlier work introduced a vLLM plugin for a single TSFM, Chronos 2 ~\cite{chronos2} on a legacy vLLM 0.16. \textbf{vTSFM} extends this frontier to vLLM 0.33 and unifies several different TSFM families behind one API, allowing for straightforward shared batching, optimizations across models, and onboarding of future TSFMs. 
+
 
 \section{Methodology}
 \textbf{Optimization scope.} This study optimizes \emph{inference serving only}; no model is trained or fine-tuned. Every pretrained checkpoint and forecast definition stays fixed while we vary scheduling, kernel submission, and inference execution.
@@ -234,13 +238,16 @@ We built, profiled, and evaluated \textbf{vTSFM}, a vLLM~0.33 V1 plugin unifying
 \section*{Acknowledgments and Contributions}
 We thank Dr.\ Kaoutar El Maghraoui (Columbia HPML) and Dr.\ Dhaval C.\ Patel (IBM Research) for their guidance and AssetOpsBench mentorship. \textbf{Vincent Li} architected the vLLM V1 plugin runtime, transport/routing, admission control, cross-request and block scheduling, TimesFM/Toto CUDA Graphs, CI/Modal GPU testing, and cross-engine benchmarks. \textbf{Tony Chen} conceived vTSFM, provisioned and managed shared GPU compute and workspace, built the initial TimesFM/Toto/Moirai adapters, implemented TF32/BF16 precision and guarded \texttt{torch.compile}, built TimesFM shared continuous decode and batched conformal calibration, and qualified 16-slot eager FP32 fusion on A100. \textbf{Taylor Le Lievre} integrated Toto/Moirai into the shared contract, built vectorized/base64 HTTP intake, optimized conformal horizon capping, expanded five-signal parity/accuracy testing, and coordinated team meetings. \textbf{Jiahao Chen Zhou} built the Nsight profiling harness, implemented TimesFM flip-batching, Toto fast unit scaling, and Moirai fused SDPA, contributed to fusion and parity, and ran the final A100 W\&B benchmarking round and dashboard.
 
-\begin{thebibliography}{15}
+\begin{thebibliography}{17}
 
 \bibitem{vtsfm}
 V.~Li, T.~Chen, T.~Le Lievre, and J.~Chen Zhou, ``vTSFM: Time-series foundation model serving extension for vLLM,'' 2026. [Online]. Available: \url{https://github.com/vinli0921/vTSFM}
 
 \bibitem{vllm}
 W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H.~Yu, J.~E.~Gonzalez, H.~Zhang, and I.~Stoica, ``Efficient memory management for large language model serving with PagedAttention,'' in \emph{Proc.\ ACM SOSP}, 2023, pp.\ 611--626.
+
+\bibitem{sglang}
+L.~Zheng \emph{et al.}, ``SGLang: Efficient execution of structured language model programs,'' in \emph{Proc.\ NeurIPS}, 2024.
 
 \bibitem{timesfm}
 A.~Das, W.~Kong, R.~Sen, and Y.~Zhou, ``A decoder-only foundation model for time-series forecasting,'' in \emph{Proc.\ ICML}, 2024. [Online]. Available: \url{https://github.com/google-research/timesfm}
@@ -254,6 +261,9 @@ Salesforce AI Research, ``Moirai 2.0 R Small,'' Hugging Face Model Card, 2025. [
 \bibitem{chronos2}
 A.~F.~Ansari \emph{et al.}, ``Chronos: Learning the language of time series,'' \emph{Trans.\ Machine Learning Research}, 2024.
 
+\bibitem{tirex2}
+P.~Podest \emph{et al.}, ``TiRex-2: Generalizing TiRex to multivariate data and streaming,'' \emph{arXiv preprint arXiv:2607.01204}, 2026. [Online]. Available: \url{https://arxiv.org/abs/2607.01204}
+
 \bibitem{assetops}
 D.~Patel \emph{et al.}, ``AssetOpsBench: Benchmarking AI agents for task automation in industrial asset operations and maintenance,'' IBM Research, 2025. [Online]. Available: \url{https://github.com/IBM/AssetOpsBench}
 
@@ -265,6 +275,7 @@ vTSFM Team, ``Nsight Systems breakdown of per-request host overhead,'' Profiling
 
 \bibitem{wandb}
 vTSFM Team, ``vTSFM on A100, round 2 (14 Dec 2026, PR 120 @ 5710108),'' Weights \& Biases report, Dec.\ 2026. [Online]. Available: \url{https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final/reports/vTSFM-on-A100,-round-2-(14-Dec-2026,-PR-120-@-5710108)--VmlldzoxODQ0MTExNw==}
+
 
 \end{thebibliography}
 
