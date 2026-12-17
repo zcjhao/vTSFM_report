@@ -265,21 +265,37 @@ across all nine quantiles.
 
 \section{Discussion}
 \subsection{What Worked, What Did Not, and Why}
-Table~\ref{tab:summary} summarizes our optimizations and findings. Overall, we have generalized three findings for TSFMs: (1)~\textbf{Fix CPU dispatch overhead:} we found that A100 was idle 73--84\% with a single request, we tackle this with fusion, CUDA Graphs, removing redundant wrapper calls and TF32/BF16; (2)~\textbf{Handle mix of traffic shape:} CUDA Graphs serve recurring fixed shapes, and block scheduling wins only on bursty mixed-shape TimesFM traffic (1.80$\times$); and (3)~\textbf{Always verify against an independent native oracle:} timing alone would have kept TimesFM TF32, which failed Eq.~\eqref{eq:parity} in every repeat.
+Table~\ref{tab:summary} summarizes our optimizations and findings.  In our baseline at batch~1 the A100 is busy only 16--27\% and we found that Python launches thousands of small kernels
+(Table~\ref{tab:nsight}). \textbf{What worked} removed or shared this host
+work. With cross-request fusion, four requests now share a model call,
+CUDA Graph replay turns thousands of launches into one, and
+model specific optimizations further improved performance.
+\textbf{What did not work} only made GPU math faster: guarded
+\texttt{torch.compile} and TF32/BF16
+gain nothing on an idle GPU. Block scheduling helped only bursty mixed-shape
+TimesFM traffic and lost under saturation
+since extra block steps add more host work. Fusion gained only 5--8\% on mixed
+shapes because requests fuse only when context and horizon match.
+Eq.~\eqref{eq:parity} in every repeat.
 
 
 \subsection{Limitations, Reproducibility, and Future Work}
-\textbf{Limitations.} 
+\textbf{Limitations.} All results come from one shared A100-40GB in FP32, ran on two workloads from one benchmark, with three repeats per point. CUDA Graphs
+cover only one fixed shape per worker at a time, Moirai fused SDPA is not parity exact
+at long horizons.
 
-\textbf{Reproducibility and tracking.} 
+\textbf{Reproducibility and tracking.} All code are open source~\cite{vtsfm}. Every benchmark run is logged with its parity result in the public W\&B dashboard linked.
 
-\textbf{Future work.} 
+\textbf{Future work.} Some immediate future work we are working on are for example Multi-shape CUDA Graph pools for mixed traffic, block scheduling that holds up under saturation. In a longer term scenario, we believe there are a lot more work to be done in order to make our serving engine the public open source reference for TSFM models.
 
 \section{Conclusion}
+We built vTSFM, which is a vLLM plugin that serves several time-series foundation models such as TimesFM~2.5, Toto~2, and
+Moirai~2.0 behind one API. Profiling showed that TSFM serving is host-bound. We have implemented optimizations that cut this overhead with techniques such as cross-request fusion, CUDA Graphs, and model-specific fixes raising throughput to 3.1--6.9$\times$ over FastAPI at
+80\,req/s and single-request throughput up to 5.5$\times$. We have showed that the outputs of the optimized served forecasts matches the native outputs. vTSFM  shows that time-series forecasting models can run on the same serving infra as LLMs, it lays the ground for an efficient public open source engine to serve tsfm models.
 
 
 \section*{Acknowledgments and Contributions}
-We thank Dr.\ Kaoutar El Maghraoui (Columbia HPML) and Dr.\ Dhaval C.\ Patel (IBM Research) for their guidance and AssetOpsBench mentorship. \textbf{Vincent Li} architected the vLLM V1 plugin runtime, transport/routing, admission control, cross-request and block scheduling, TimesFM/Toto CUDA Graphs, CI/Modal GPU testing, and cross-engine benchmarks. \textbf{Tony Chen} conceived vTSFM, provisioned and managed shared GPU compute and workspace, built the initial TimesFM/Toto/Moirai adapters, implemented TF32/BF16 precision and guarded \texttt{torch.compile}, built TimesFM shared continuous decode and batched conformal calibration, and qualified 16-slot eager FP32 fusion on A100. \textbf{Taylor Le Lievre} integrated Toto/Moirai into the shared contract, built vectorized/base64 HTTP intake, optimized conformal horizon capping, expanded five-signal parity/accuracy testing, and coordinated team meetings. \textbf{Jiahao Chen Zhou} built the Nsight profiling harness, implemented TimesFM flip-batching, Toto fast unit scaling, and Moirai fused SDPA, contributed to fusion and parity, and ran the final A100 W\&B benchmarking round and dashboard.
+We thank Dr.\ Kaoutar El Maghraoui and Dr.\ Dhaval C.\ Patel (IBM Research) for their guidance and mentorship. \textbf{Vincent Li} architected the vLLM V1 plugin runtime, cross-request and block scheduling, TimesFM/Toto CUDA Graphs, and cross-engine benchmarks. \textbf{Tony Chen} conceived vTSFM, provisioned and managed shared GPU compute and workspace, built the initial TimesFM/Toto/Moirai adapters, implemented TF32/BF16 precision and guarded \texttt{torch.compile}. \textbf{Taylor Le Lievre} integrated Toto/Moirai into the shared contract, built vectorized/base64 HTTP intake, optimized conformal horizon capping, and coordinated team meetings. \textbf{Jiahao Chen Zhou} built the profiling harness, managed benchmarking and optimizations discovery, implemented TimesFM flip-batching, Toto fast unit scaling, and Moirai fused SDPA.
 
 \begin{thebibliography}{17}
 
