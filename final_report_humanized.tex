@@ -99,7 +99,7 @@ We implement vTSFM as a plugin to the vLLM 0.33.0 V1 pooling interface, which su
 \end{table}
 
 vTSFM is designed as a general purpose wrapper for any time-series foundation model returning quantile forecasts for independent univariate series. Extending compatibility to new models only requires the implementation of an adapter that replicates the native forecasting pipeline. For this project, we designed adapters for and evaluated TimesFM 2.5, Toto 2, and Moirai 2.0. The size, specs, and runtime quirks of each of these models are summarized in Table \ref{tab:models}. \\
-We source our data for testing workloads and performance evaluation from the IBM AssetOpsBench ~\cite{assetops} suite as part of our collaboration with the team. Using 4 windows of supply temperature data from Chiller 6 sensor data (\texttt{B1/C2048/H96}), we measure performance for single requests as well as open-loop requests arriving at 20/40/80 req/s, with a target of a 500ms p99 SLO. The MetroPT sensor data is used to construct a long-horizon burst workload(\texttt{B2/C512/H1024}, 100 reqs 1 ms apart) and long-context workload (\texttt{B8/C7168/H96} for Moirai, \texttt{B16/C7168/H96} for TimesFM/Toto), as well as mixed-length requests consisting of 1, 2, or 4 independent series arriving at 10 or 30 reqs/s. \\
+We source our data for testing workloads and performance evaluation from the IBM AssetOpsBench~\cite{assetops} suite as part of our collaboration with the AssetOpsBench team, from which we build four workloads. Using 4 windows of supply temperature data from Chiller 6 sensor (\texttt{B1/C2048/H96}), we measure performance for closed-loop single requests and open-loop requests arriving at 10/20/40/80 req/s, with a target of a 500ms p99 SLO. The MetroPT sensor data is used to construct a long-horizon burst workload (\texttt{B2/C512/H1024} sent 1 ms apart) and a "bursty" workload consisting of groups of 16 mixed-length requests arriving every 250 ms. Each workload sends 3 rounds of 100 requests each and reports throughput and p99 latency. \\
 All runs used a dedicated A100-SXM4-40GB GPU hosted on a Google Cloud Platform VM. By default, workloads run in eager FP32 with TF32 off, and compiled execution is opt-in at runtime. Some earlier profiling experiments also used RTX A6000 cards through Columbia's Insomnia cluster as a cost saving measure.
 
 
@@ -124,19 +124,19 @@ All runs used a dedicated A100-SXM4-40GB GPU hosted on a Google Cloud Platform V
 
 \subsection{Baseline Profiling and Bottleneck Diagnosis}
 
-We evaluated our initial baseline performance by wrapping each model's unmodified Python API with a single-worker FastAPI server, and measuring request throughput with across our single-request, 80 reqs/s burst, and mixed-length burst (30 reqs/s)  workloads. The first column of Table \ref{tab:fusion} shows the baseline request throughput, which is essentially for all 3 models. Peak GPU memory also remains low (1.8-3.3GB used of 40GB available). These measurements indicate that a lack of concurrency is one of the key bottleneck for us to address, and . \\
+We evaluated our initial baseline performance by wrapping each model's unmodified Python API with a single-worker FastAPI server, and measuring request throughput under our closed-loop single request workload and our 80 reqs/s open-loop workload. The first column of Table \ref{tab:fusion} shows the baseline  throughput using FastAPI, which is essentially the same between unloaded and loaded requests across all 3 models. Although not shown in the table, peak GPU memory also remains low over the course of the 80/s workload (1.8-3.3GiB used of 40GiB available). These measurements indicate that a lack of concurrency is a key bottleneck we must to address, and there is ample headroom to implement request batching. \\
 
-The second baseline we performed measured performance of our basic vTSFM wrapper before we implemented any of our optimizations. Using NVIDIA Nsight systems over 50 runs our single-request workload after 5 warmup steps, we profiled the in-process vTSFM with requests sent directly to each adapter (i.e. only pipeline step 4) and the full HTTP serving path (i.e. every pipeline step) and report latency for the adapter core plus the additional overhead from the serving layers. We scale the reported profile times by the ratio against untraced end-to-end time to account for the additional overhead added to each kernel launch by CUDA tracing. Table \ref{tab:nsight} summarizes our Nsight profiling. Our second key bottleneck is immediately visible: single requests significantly under-utilize the GPU (busy\% between 16-27\%) due to substantial overhead from many small kernel launches, indicating that fusing kernels through compilation is a high-priority optimization.
+The second baseline we conducted measured performance of our basic vTSFM wrapper before any of our optimizations. Using NVIDIA Nsight systems over 50 runs our single-request workload after 5 warmup steps, we profiled the in-process vTSFM with requests sent directly to each adapter (i.e. only pipeline step 4) and the full HTTP serving path (i.e. every pipeline step) and report latency for the adapter core plus the additional overhead from the serving layers. We scale the reported profile times by the ratio against untraced end-to-end time to account for the additional overhead added to each kernel launch by CUDA tracing. Table \ref{tab:nsight} summarizes our Nsight profiling. Our second key bottleneck is immediately visible: single requests significantly under-utilize the GPU (busy\% between 16-27\%). This primarily appears to be the result of substantial overhead from dispatching many small kernels, and so reducing per-request launch cost is one our high-priority optimizations.
 
 \subsection{Evaluation Metrics and Independent Verification}
 
-Our primary evaluation compares our system across 4 serving modes; the native FastAPI baseline, 1-slot vTSFM, 4-slot unfused vTSFM, and 4-slot fused TSFM. Each model and each serving mode is evaluated on a seeded run of three different workloads: single-request, 20/40/80 reqs/s burst, and mixed-history bursts at 10 and 30 reqs/s. Each configuration is evaluated for 4 rounds of 100 requests for a total of 28,800 times responses, with evaluation order rotated for fairness. We report completed throughput, worst-rotation arrival-to-reply p99 against a 500 ms SLO, and NVML GPU residency (20 ms polling) separately from PyTorch allocator peaks, and with the timing and throughput metrics summarized in Table \ref{tab:fusion}.
+Our primary evaluation compares our system across three serving modes; the FastAPI native baseline, 1-slot vTSFM, and 4-slot fused TSFM. Each model and each serving mode is evaluated on a seeded run on all four of our workloads, with the exception of FastAPI not running the bursty workload. We report completed throughput, worst-rotation arrival-to-reply p99 against a 500 ms SLO, and NVML GPU residency (20 ms polling) in addition to PyTorch allocator peaks.
 Additionally, after every optimization and change we apply, we perform a parity check against outputs from the native API that evaluates
 \begin{equation}
   |\hat{y}_{\mathrm{served}} - \hat{y}_{\mathrm{native}}| \leq 10^{-4} + 10^{-4}\,|\hat{y}_{\mathrm{native}}|,
   \label{eq:parity}
 \end{equation}
-across all nine quantiles. Each W\&B run carries a pass, fail, or unchecked parity tag.
+across all nine quantiles.
 
 
 \begin{figure*}[!t]
@@ -160,33 +160,31 @@ across all nine quantiles. Each W\&B run carries a pass, fail, or unchecked pari
 
 \begin{table}[t]
   \centering
-  \caption{Matched A100 serving matrix ($C2048/H96$, FP32): completed req/s
-  and latency for homogeneous $B1$ and mixed 1--4-series arrivals.}
+  \caption{A100 serving comparison  over three rounds of 100 requests}
   \label{tab:fusion}
   \footnotesize
   \setlength{\tabcolsep}{2.5pt}
-  \begin{tabular}{@{}lrrrrrr@{}}
+  \begin{tabular}{@{}lrrrrr@{}}
     \toprule
-    & \multicolumn{4}{c}{\textbf{Throughput (req/s)}} & & \textbf{Latency (s)} \\
-    \cmidrule(lr){2-5}\cmidrule(l){7-7}
-    \textbf{Load} & \textbf{FastAPI} & \textbf{1-slot} & \textbf{Unfused} &
-      \textbf{Fused} & \textbf{Speedup} & \textbf{FastAPI$\to$Fused} \\
+    & \multicolumn{3}{c}{\textbf{Throughput (req/s)}} & & \textbf{p99 (s)} \\
+    \cmidrule(lr){2-4}\cmidrule(l){6-6}
+    \textbf{Load} & \textbf{FastAPI} & \textbf{1-slot} & \textbf{4-slot} &
+      \textbf{Speedup} & \textbf{Base$\to$4-slot} \\
     \midrule
-    \multicolumn{7}{@{}l}{\emph{TimesFM}} \\
-    \quad Single Req   &  5.79 & 10.73 & 10.64 & 10.55 & 1.80$\times$ & 0.175$\to$0.098 \\
-    \quad 80/s       &  5.88 & 11.57 & 11.62 & 41.76 & 7.16$\times$ & 16.1$\to$1.34 \\
-    \quad Mixed 30/s &  7.75 & 15.44 & 15.77 & 17.81 & 2.30$\times$ & 9.6$\to$2.34 \\
-    \multicolumn{7}{@{}l}{\emph{Toto}} \\
-    \quad Single Req    &  8.04 & 13.25 & 13.17 & 13.15 & 1.62$\times$ & 0.127$\to$0.079 \\
-    \quad 80/s       &  8.20 & 14.51 & 14.89 & 49.89 & 6.12$\times$ & 11.1$\to$1.02 \\
-    \quad Mixed 30/s &  8.03 & 14.48 & 14.51 & 16.93 & 2.11$\times$ & 9.2$\to$2.65 \\
-    \multicolumn{7}{@{}l}{\emph{Moirai}} \\
-    \quad Single Req    & 24.43 & 23.41 & 23.43 & 23.60 & 0.97$\times$ & 0.043$\to$0.044 \\
-    \quad 80/s       & 24.49 & 27.09 & 28.86 &      \textbf{76.07}$^\star$ & 3.11$\times$ & 3.0$\to$\textbf{0.15} \\
-    \quad Mixed 30/s & 20.15 & 25.58 & 26.12 & \textbf{27.40}$^\star$ & 1.36$\times$ & 1.7$\to$\textbf{0.38} \\
+    \multicolumn{6}{@{}l}{\emph{TimesFM}} \\
+    \quad Unloaded &  5.79 & 10.28 & 10.19 & 1.76$\times$ & 0.184$\to$0.109 \\
+    \quad 80/s     &  5.88 & 11.19 & 40.71 & 6.92$\times$ & 15.7$\to$1.29 \\
+    \quad Bursty   &   --- &  5.24 &  5.51 & 1.05$\times^\dagger$ & 17.5$\to$16.6$^\dagger$ \\
+    \multicolumn{6}{@{}l}{\emph{Toto}} \\
+    \quad Unloaded &  8.04 & 13.51 & 13.45 & 1.67$\times$ & 0.141$\to$0.080 \\
+    \quad 80/s     &  8.20 & 14.72 & 53.08 & 6.47$\times$ & 10.9$\to$0.733 \\
+    \quad Bursty   &   --- & 11.77 & 12.66 & 1.08$\times^\dagger$ & 6.93$\to$6.38$^\dagger$ \\
+    \multicolumn{6}{@{}l}{\emph{Moirai}} \\
+    \quad Unloaded & 24.42 & 22.83 & 22.55 & 0.92$\times$ & 0.045$\to$0.055 \\
+    \quad 80/s     & 24.37 & 26.32 & \textbf{76.30}$^\star$ & 3.13$\times$ & 2.86$\to$\textbf{0.147} \\
+    \quad Bursty   &   --- &  7.68 &  8.07 & 1.05$\times^\dagger$ & 11.4$\to$10.9$^\dagger$ \\
     \bottomrule
-    \multicolumn{7}{@{}p{\columnwidth}@{}}{\scriptsize $^\star$Meets the 500\,ms p99 SLO
-    in all four rotations.}
+    \multicolumn{6}{@{}p{\columnwidth}@{}}{$^\star$Meets the 500\,ms p99 SLO in every round. $^\dagger$No FastAPI run for Bursty workloads; speedup and p99 compare 1-slot to 4-slot. }
   \end{tabular}
 \end{table}
 
@@ -267,6 +265,7 @@ across all nine quantiles. Each W\&B run carries a pass, fail, or unchecked pari
 
 \section{Discussion}
 \subsection{What Worked, What Did Not, and Why}
+Table~\ref{tab:summary} summarizes our optimizations and findings. Overall, we have generalized three findings for TSFMs: (1)~\textbf{Fix CPU dispatch overhead:} we found that A100 was idle 73--84\% with a single request, we tackle this with fusion, CUDA Graphs, removing redundant wrapper calls and TF32/BF16; (2)~\textbf{Handle mix of traffic shape:} CUDA Graphs serve recurring fixed shapes, and block scheduling wins only on bursty mixed-shape TimesFM traffic (1.80$\times$); and (3)~\textbf{Always verify against an independent native oracle:} timing alone would have kept TimesFM TF32, which failed Eq.~\eqref{eq:parity} in every repeat.
 
 
 \subsection{Limitations, Reproducibility, and Future Work}
